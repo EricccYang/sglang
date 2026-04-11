@@ -13,6 +13,7 @@
 # ==============================================================================
 """A scheduler that manages a tensor parallel GPU worker."""
 
+import bisect
 import faulthandler
 import logging
 import os
@@ -986,6 +987,29 @@ class Scheduler(
             self.init_new_token_ratio - self.min_new_token_ratio
         ) / envs.SGLANG_NEW_TOKEN_RATIO_DECAY_STEPS.get()
         self.new_token_ratio = self.init_new_token_ratio
+
+        # Throughput-aware batching state
+        self._throughput_cap_consecutive = 0
+        self._throughput_cap_max_consecutive = 3
+
+    def _make_throughput_bs_check(self):
+        """Build a callable that checks if a candidate batch size is throughput-efficient."""
+        graph_runner = getattr(self.tp_worker.model_runner, "graph_runner", None)
+        if graph_runner is None or graph_runner.throughput_cap_table is None:
+            return None
+
+        cap_table = graph_runner.throughput_cap_table
+        capture_bs = graph_runner.capture_bs
+
+        def check(candidate_bs: int) -> bool:
+            idx = bisect.bisect_left(capture_bs, candidate_bs)
+            if idx >= len(capture_bs):
+                return True
+            padded_bs = capture_bs[idx]
+            capped = cap_table.get(padded_bs, padded_bs)
+            return candidate_bs <= capped
+
+        return check
 
     def init_soft_watchdog(self, server_args: ServerArgs):
         if (x := server_args.soft_watchdog_timeout) is not None:
@@ -2422,6 +2446,14 @@ class Scheduler(
             if dynamic_size is not None:
                 chunked_prefill_size = dynamic_size
 
+        # Throughput-aware batch size check
+        throughput_bs_check = None
+        if (
+            self.server_args.enable_throughput_aware_batching
+            and self._throughput_cap_consecutive < self._throughput_cap_max_consecutive
+        ):
+            throughput_bs_check = self._make_throughput_bs_check()
+
         # Prefill policy
         adder = PrefillAdder(
             self.page_size,
@@ -2438,6 +2470,7 @@ class Scheduler(
             prefill_max_requests=self.server_args.prefill_max_requests,
             prefill_delayer_single_pass=prefill_delayer_single_pass,
             dllm_config=self.dllm_config,
+            throughput_bs_check=throughput_bs_check,
         )
 
         if self.chunked_req is not None:
@@ -2523,6 +2556,13 @@ class Scheduler(
         can_run_list: List[Req] = adder.can_run_list
         if len(can_run_list) == 0:
             return None
+
+        # Update throughput-aware batching anti-starvation counter
+        if self.server_args.enable_throughput_aware_batching:
+            if adder.throughput_capped:
+                self._throughput_cap_consecutive += 1
+            else:
+                self._throughput_cap_consecutive = 0
 
         can_run_set = set(can_run_list)
         self.waiting_queue = [x for x in self.waiting_queue if x not in can_run_set]

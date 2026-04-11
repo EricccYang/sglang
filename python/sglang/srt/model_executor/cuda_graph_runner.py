@@ -573,6 +573,7 @@ class CudaGraphRunner:
             model_runner, self.num_tokens_per_bs
         )
         log_info_on_rank0(logger, f"Capture cuda graph bs {self.capture_bs}")
+        self.throughput_cap_table: Optional[Dict[int, int]] = None
         if KTRANSFORMERS_AVAILABLE:
             KTMoEWrapper.set_capture_batch_sizes(self.capture_bs)
 
@@ -839,6 +840,99 @@ class CudaGraphRunner:
 
         if self.enable_profile_cuda_graph:
             self._post_process_after_profile(prof)
+
+        if self.model_runner.server_args.enable_throughput_aware_batching:
+            self._init_throughput_aware_batching()
+
+    def _init_throughput_aware_batching(self):
+        """Profile each captured CUDA graph and build a throughput-aware cap table."""
+        log_info_on_rank0(
+            logger,
+            "Profiling CUDA graph latencies for throughput-aware batching...",
+        )
+        latency_table = self._profile_graph_latencies()
+        self.throughput_cap_table = self._build_throughput_cap_table(latency_table)
+        log_info_on_rank0(
+            logger,
+            f"Throughput-aware cap table (captured_bs -> capped_bs): "
+            f"{self.throughput_cap_table}",
+        )
+
+    def _profile_graph_latencies(
+        self, num_warmup: int = 3, num_runs: int = 10
+    ) -> Dict[int, float]:
+        """Replay each captured graph and measure its median latency in ms."""
+        latency_table = {}
+        for bs in self.capture_bs:
+            key = bs
+            if key not in self.graphs:
+                continue
+            graph = self.graphs[key]
+
+            # Warmup
+            for _ in range(num_warmup):
+                graph.replay()
+            self.device_module.synchronize()
+
+            # Timed runs using CUDA events
+            start_events = [
+                torch.cuda.Event(enable_timing=True) for _ in range(num_runs)
+            ]
+            end_events = [
+                torch.cuda.Event(enable_timing=True) for _ in range(num_runs)
+            ]
+            for i in range(num_runs):
+                start_events[i].record()
+                graph.replay()
+                end_events[i].record()
+            self.device_module.synchronize()
+
+            times = sorted(
+                start_events[i].elapsed_time(end_events[i]) for i in range(num_runs)
+            )
+            latency_table[bs] = times[num_runs // 2]  # median
+
+        return latency_table
+
+    def _build_throughput_cap_table(
+        self, latency_table: Dict[int, float]
+    ) -> Dict[int, int]:
+        """Build a mapping: captured_bs -> optimal batch size to use.
+
+        For each captured_bs, compare its throughput (bs / latency) with the
+        previous captured_bs. If the previous one has higher throughput, cap to it.
+        """
+        cap_table = {}
+        sorted_bs = sorted(latency_table.keys())
+        for i, bs in enumerate(sorted_bs):
+            cap_table[bs] = bs  # default: use itself
+            if i > 0:
+                prev_bs = sorted_bs[i - 1]
+                throughput_cur = bs / latency_table[bs]
+                throughput_prev = prev_bs / latency_table[prev_bs]
+                if throughput_prev > throughput_cur:
+                    cap_table[bs] = prev_bs
+        return cap_table
+
+    def get_efficient_bs_cap(self, raw_bs: int) -> Optional[int]:
+        """Given a raw batch size, return the efficient cap if capping is beneficial.
+
+        Returns the capped batch size if the raw_bs would pad to a captured_bs
+        that has worse throughput than the previous captured_bs.
+        Returns None if no capping is needed.
+        """
+        if self.throughput_cap_table is None:
+            return None
+
+        index = bisect.bisect_left(self.capture_bs, raw_bs)
+        if index >= len(self.capture_bs):
+            return None
+        padded_bs = self.capture_bs[index]
+
+        capped_bs = self.throughput_cap_table.get(padded_bs, padded_bs)
+        if capped_bs < raw_bs:
+            return capped_bs
+        return None
 
     def _capture_graph(self, graph, pool, stream, run_once_fn):
         if self.model_runner.server_args.debug_cuda_graph:

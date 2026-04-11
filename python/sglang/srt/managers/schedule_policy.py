@@ -29,7 +29,7 @@ import random
 from collections import Counter, defaultdict
 from contextlib import contextmanager
 from enum import Enum, auto
-from typing import TYPE_CHECKING, Dict, List, Optional, Set, Union
+from typing import TYPE_CHECKING, Callable, Dict, List, Optional, Set, Union
 
 import torch
 
@@ -389,6 +389,7 @@ class PrefillAdder:
         prefill_max_requests: Optional[int] = None,
         prefill_delayer_single_pass: Optional[PrefillDelayerSinglePassExecutor] = None,
         dllm_config: Optional[DllmConfig] = None,
+        throughput_bs_check: Optional[Callable[[int], bool]] = None,
     ):
         self.page_size = page_size
         self.tree_cache = tree_cache
@@ -437,6 +438,8 @@ class PrefillAdder:
         self.prefill_max_requests = prefill_max_requests
         self.prefill_delayer_single_pass = prefill_delayer_single_pass
         self.max_prefill_bs = max_prefill_bs
+        self.throughput_bs_check = throughput_bs_check
+        self.throughput_capped = False
 
     def _init_dllm_meta(self, dllm_config: DllmConfig):
         self.dllm_block_size = dllm_config.block_size
@@ -747,6 +750,12 @@ class PrefillAdder:
 
         if (x := self.prefill_max_requests) is not None and len(self.can_run_list) >= x:
             return AddReqResult.OTHER
+
+        if self.throughput_bs_check is not None:
+            candidate_bs = len(self.can_run_list) + 1
+            if not self.throughput_bs_check(candidate_bs):
+                self.throughput_capped = True
+                return AddReqResult.OTHER
 
         if req.sampling_params.ignore_eos and getattr(self.tree_cache, "disable", True):
             return self.add_one_req_ignore_eos(req)

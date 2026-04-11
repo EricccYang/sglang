@@ -620,6 +620,7 @@ class ServerArgs:
     cuda_graph_bs: Optional[List[int]] = None
     disable_cuda_graph: bool = False
     disable_cuda_graph_padding: bool = False
+    enable_throughput_aware_batching: bool = False
     enable_profile_cuda_graph: bool = False
     enable_cudagraph_gc: bool = False
     debug_cuda_graph: bool = False
@@ -1284,6 +1285,15 @@ class ServerArgs:
                 self.torch_compile_max_bs > 0
             ), "cuda_graph_bs should contain positive batch sizes"
             self.cuda_graph_max_bs = self.torch_compile_max_bs
+
+        if self.enable_throughput_aware_batching and (
+            self.disable_cuda_graph_padding or self.disable_cuda_graph
+        ):
+            logger.warning(
+                "enable_throughput_aware_batching has no effect when CUDA graphs are "
+                "disabled or padding is disabled. Turning it off."
+            )
+            self.enable_throughput_aware_batching = False
 
         if self.piecewise_cuda_graph_max_tokens is None:
             # Refer to pr #15927, by default we set the piecewise cuda graph max tokens to the chunked prefill size by default.
@@ -5656,6 +5666,13 @@ class ServerArgs:
             "--disable-cuda-graph-padding",
             action="store_true",
             help="Disable cuda graph when padding is needed. Still uses cuda graph when padding is not needed.",
+        )
+        parser.add_argument(
+            "--enable-throughput-aware-batching",
+            action="store_true",
+            help="Profile CUDA graph latencies at startup and cap batch sizes at the most "
+            "efficient captured size to maximize throughput. Only effective when CUDA "
+            "graphs are enabled and padding is not disabled.",
         )
         parser.add_argument(
             "--enable-profile-cuda-graph",
